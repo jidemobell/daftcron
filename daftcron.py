@@ -3380,6 +3380,19 @@ def cmd_status(args, cfg) -> None:
         print(f"  {ok if have_pw else bad} password "
               + ("found" if have_pw
                  else "MISSING (secrets.toml, env var, or Keychain)"))
+    elif source == "search":
+        counties = (cfg.get("filters", {}).get("counties") or [])
+        shapes = [c for c in counties
+                  if COUNTY_SHAPE_IDS.get(str(c).strip().lower())]
+        accepted = bool(ingest_cfg.get("accept_automated_access"))
+        print(f"  {ok if accepted else warn} source: search API"
+              f" — {len(shapes)}/{len(counties)} counties resolved")
+        if not accepted:
+            print("      ingest.accept_automated_access is false — `ingest` "
+                  "will refuse; see README 'Data source'")
+        print(f"      {cfg['daft'].get('search_max_pages', 6)} page(s) x 50, "
+              f"up to {cfg['daft'].get('max_details_per_run', 120)} "
+              f"ad pages/run")
     else:
         mail_dir = Path(ingest_cfg.get("email_dir", "mail"))
         if not mail_dir.is_absolute():
@@ -3417,7 +3430,22 @@ def cmd_status(args, cfg) -> None:
         print(f"  {warn} no job installed at {launchd_plist_path()}")
         print("      fix:  python3 daftcron.py install-schedule")
     if not shutil.which("launchctl"):
-        print(f"  {warn} launchctl not found — not macOS?")
+        # Linux box: the equivalent question is what cron has.
+        try:
+            cron = subprocess.run(["crontab", "-l"], capture_output=True,
+                                  text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            cron = ""
+        cron_row = next((l for l in cron.splitlines()
+                         if "daftcron" in l and not l.strip().startswith("#")),
+                        None)
+        if cron_row:
+            print(f"  {ok} cron: {cron_row.strip()}")
+        elif shutil.which("crontab"):
+            print(f"  {warn} no crontab entry — nothing runs automatically")
+            print(f"      add one for {ROOT / 'daftcron.py'} ingest")
+        else:
+            print(f"  {warn} no scheduler found (no launchctl, no crontab)")
     else:
         try:
             listing = subprocess.run(
