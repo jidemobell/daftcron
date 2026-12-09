@@ -30,6 +30,8 @@ Commands
   stats         Coverage summary for the local database.
   export        Dump current matches to CSV.
   test-telegram Send a test message to confirm credentials.
+  install-schedule    Write the launchd job for THIS copy's absolute paths.
+  uninstall-schedule  Unload the job and remove its plist.
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ import email
 import html
 import json
 import os
+import plistlib
 import re
 import shutil
 import socket
@@ -55,6 +58,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from email import policy as email_policy
 from email import utils as email_utils
+from math import asin, cos, radians, sin, sqrt
 from pathlib import Path
 
 try:
@@ -302,6 +306,169 @@ def http_get(url: str, user_agent: str, retries: int = 3, timeout: int = 30) -> 
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Stage 1b — Daft's own search API
+#
+# This is the endpoint daft.ie's website calls when you filter the map, so it
+# answers a much smaller question than the sitemap does: "what matches my
+# filters right now", not "what exists in Ireland". The whole market for the
+# eight configured counties is ~285 ads in ~6 requests, against 342 sitemap
+# pages and 68k ads for the same thing.
+#
+# The payload contract below was read off the `daftlistings` package
+# (MIT, github.com/AnthonyBloomer/daftlistings) and verified against the live
+# endpoint on 2026-12-09 — 200 OK, 285 results. It is reimplemented here rather
+# than imported because that package drags in folium and branca, which would
+# end this project's zero-dependency property for the sake of a HTTP POST.
+# ─────────────────────────────────────────────────────────────────────────────
+
+DAFT_SEARCH_URL = "https://gateway.daft.ie/api/v2/ads/listings"
+
+# config listing_types -> the API's `section` value.
+DAFT_SECTIONS = {
+    "for-rent": "residential-to-rent",
+    "share": "sharing",
+    "for-sale": "residential-for-sale",
+}
+
+# Daft's own county shape ids, used for geoFilter. Taken from the same package;
+# they are stable integers in Daft's area tree, not magic numbers of ours.
+COUNTY_SHAPE_IDS = {
+    "antrim": "27", "armagh": "28", "carlow": "10", "cavan": "25",
+    "clare": "16", "cork": "15", "derry": "31", "donegal": "24",
+    "down": "32", "dublin": "1", "fermanagh": "30", "galway": "19",
+    "kerry": "14", "kildare": "3", "kilkenny": "11", "laois": "8",
+    "leitrim": "23", "limerick": "17", "longford": "5", "louth": "9",
+    "mayo": "20", "meath": "2", "monaghan": "26", "offaly": "6",
+    "roscommon": "21", "sligo": "22", "tipperary": "18", "tyrone": "29",
+    "waterford": "12", "westmeath": "7", "wexford": "13", "wicklow": "4",
+}
+
+
+def _curl_post_json(url: str, headers: dict[str, str], payload: dict,
+                    timeout: int = 30) -> tuple[int, str]:
+    """POST JSON with curl. Body goes in on stdin, so nothing needs escaping.
+
+    curl rather than urllib for the same reason http_get uses it: daft.ie's WAF
+    rejects Python's TLS fingerprint.
+    """
+    if not CURL:
+        sys.exit("curl not found on PATH — daftcron needs it for daft.ie.")
+    argv = [CURL, "--silent", "--show-error", "--compressed",
+            "--max-time", str(timeout), "--write-out", "\n%{http_code}"]
+    for name, value in headers.items():
+        argv += ["--header", f"{name}: {value}"]
+    argv += ["--request", "POST", "--data", "@-", url]
+
+    body = json.dumps(payload)
+    try:
+        proc = subprocess.run(argv, input=body, capture_output=True,
+                              text=True, timeout=timeout + 15)
+    except subprocess.TimeoutExpired:
+        return 0, "timeout"
+    except OSError as exc:
+        return 0, f"{type(exc).__name__}: {exc}"
+    if proc.returncode != 0:
+        return 0, (proc.stderr or "").strip()
+    out = proc.stdout or ""
+    head, _, code = out.rpartition("\n")
+    return (int(code) if code.strip().isdigit() else 0), head.strip()
+
+
+def search_payload(cfg: dict, offset: int, pagesize: int = 50) -> dict:
+    """Build the filter body from config, so the API does the narrowing.
+
+    Server-side filtering is the point: the API returns only ads that could
+    pass `passes_filters`, so the per-ad fetch cost is paid on candidates
+    rather than on the entire country.
+    """
+    daft = cfg["daft"]
+    f = cfg["filters"]
+    section = DAFT_SECTIONS.get(
+        (daft.get("listing_types") or ["for-rent"])[0], "residential-to-rent")
+
+    payload: dict = {"section": section, "sort": "publishDateDesc",
+                     "paging": {"from": str(offset), "pagesize": str(pagesize)}}
+
+    ranges = []
+    if f.get("min_price") or f.get("max_price"):
+        # Rental and sale price are separate filter names on this API.
+        name = "salePrice" if section == "residential-for-sale" else "rentalPrice"
+        ranges.append({"name": name,
+                       "from": str(f.get("min_price") or 0),
+                       "to": str(f.get("max_price") or 10_000_000)})
+    if f.get("min_beds") or f.get("max_beds"):
+        ranges.append({"name": "numBeds",
+                       "from": str(f.get("min_beds") or 0),
+                       "to": str(f.get("max_beds") or 20)})
+    if ranges:
+        payload["ranges"] = ranges
+
+    shape_ids = []
+    for county in f.get("counties") or []:
+        shape = COUNTY_SHAPE_IDS.get(str(county).strip().lower())
+        if shape:
+            shape_ids.append(shape)
+        else:
+            log(f"  ! no Daft shape id for '{county}' — dropped from geoFilter")
+    if shape_ids:
+        payload["geoFilter"] = {"storedShapeIds": shape_ids,
+                                "geoSearchType": "STORED_SHAPES"}
+    return payload
+
+
+def search_stubs(cfg: dict) -> list[dict]:
+    """Current matching ads as {id, url}, newest first. No detail fetch.
+
+    Only ids and paths are taken from here. Everything that decides a listing's
+    fate — point, county, BER, description, eircode — comes from the ad page,
+    parsed once by parse_listing, so there is a single parser rather than two
+    that can disagree.
+    """
+    daft = cfg["daft"]
+    headers = {
+        "Content-Type": "application/json",
+        "brand": "daft",
+        "platform": "web",
+        "Origin": BASE_URL,
+        "Referer": BASE_URL + "/",
+        "User-Agent": daft["user_agent"],
+    }
+    pages = int(daft.get("search_max_pages", 6) or 1)
+    stubs: list[dict] = []
+    seen: set[int] = set()
+
+    for page in range(pages):
+        offset = page * 50
+        status, body = _curl_post_json(
+            DAFT_SEARCH_URL, headers, search_payload(cfg, offset))
+        if status != 200:
+            log(f"  ! search page {page + 1} failed ({status or 'no response'}): "
+                f"{body[:120]}")
+            break
+        try:
+            doc = json.loads(body)
+        except json.JSONDecodeError:
+            log(f"  ! search page {page + 1} returned non-JSON")
+            break
+
+        page_listings = doc.get("listings") or []
+        for entry in page_listings:
+            inner = entry.get("listing") or {}
+            ad_id = _to_int(inner.get("id"))
+            path = inner.get("seoFriendlyPath")
+            if ad_id and path and ad_id not in seen:
+                seen.add(ad_id)
+                stubs.append({"id": ad_id, "url": BASE_URL + path})
+
+        paging = doc.get("paging") or {}
+        if not paging.get("nextFrom"):
+            break
+        time.sleep(float(daft.get("request_delay_seconds", 1.0) or 0))
+
+    return stubs
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Stage 1 — harvest the sitemap
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -417,6 +584,9 @@ def parse_listing(page_html: str, ad_id: int, url: str) -> dict | None:
         "lng": lng,
         "description": description[:4000],
         "facilities": (facilities or "")[:600],
+        # Marks a record that came from the ad page itself, so nothing tries to
+        # enrich it again. Not stored — `store` writes an explicit column list.
+        "_detail_loaded": True,
     }
 
 
@@ -425,6 +595,43 @@ def fetch_detail(cfg: dict, ad_id: int, url: str) -> dict | None:
     if not page:
         return None
     return parse_listing(page, ad_id, url)
+
+
+def enrich_coordinates(cfg: dict, rec: dict) -> None:
+    """Fill lat/lng from the ad page when the alert email did not carry them.
+
+    The alert email is a summary: it has the price and the address slug but no
+    point, which is why the commute used to be keyed on the slug at all. The ad
+    page does carry one and parse_listing already reads it, so the distance
+    check gets a real coordinate for one extra polite request per new listing.
+
+    Only the point is copied across. The description on that page would also
+    switch on the scam-phrase and exclude_keywords heuristics, which is a
+    behaviour change for every listing rather than the data gap this exists to
+    close.
+    """
+    if not cfg.get("daft", {}).get("fetch_details", False):
+        return
+    if rec.get("_detail_loaded"):
+        # Already came from the ad page — including the case where that page
+        # genuinely has no point. Re-fetching to learn the same thing cost one
+        # wasted request per such listing on every search run.
+        return
+    if rec.get("lat") is not None and rec.get("lng") is not None:
+        return
+    url = rec.get("url")
+    if not url:
+        return
+
+    time.sleep(float(cfg["daft"].get("request_delay_seconds", 1.0) or 0))
+    detail = fetch_detail(cfg, rec["id"], url)
+    if not detail:
+        log(f"  ! no detail page for {rec['id']} — commute falls back")
+        return
+    if detail.get("lat") is not None and detail.get("lng") is not None:
+        rec["lat"], rec["lng"] = detail["lat"], detail["lng"]
+    else:
+        log(f"  ! no coordinates on the ad page for {rec['id']}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -752,28 +959,122 @@ def passes_filters(rec: dict, cfg: dict) -> tuple[bool, str]:
     return True, ""
 
 
-def commute_minutes(rec: dict, cfg: dict) -> int | None:
-    """One-way drive minutes for this listing, from [commute.times].
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Great-circle distance in km."""
+    p1, p2 = radians(float(lat1)), radians(float(lat2))
+    dp = p2 - p1
+    dl = radians(float(lng2) - float(lng1))
+    a = sin(dp / 2) ** 2 + cos(p1) * cos(p2) * sin(dl / 2) ** 2
+    return 2 * 6371.0088 * asin(sqrt(a))
 
-    Matches table keys as substrings of the listing URL, title and area. An
-    exact key match would never fire: Daft's area slug is the whole address
-    (e.g. 'maryfield-drive-artane-dublin-5'), so the table key has to be found
-    within it rather than equalled. Longest key wins, so a specific entry like
-    'dunboyne-meath' beats a shorter one.
 
-    Returns None when nothing matches, which scores neutrally and raises a flag
-    rather than inventing a number.
+def _slug_haystacks(rec: dict) -> tuple[str, str]:
+    """The two spellings a table key is matched against.
+
+    Daft writes the county as "co-<county>" inside the address slug, so a key
+    written "navan-meath" never appears verbatim in
+    "4-beechmount-grove-navan-co-meath". The compact form normalises that away,
+    and folds "dublin-d15" into "dublin-15".
     """
-    table = cfg.get("commute", {}).get("times") or {}
-    if not table:
-        return None
-    lookup = {str(k).lower(): v for k, v in table.items()}
-
     haystack = " ".join([
         str(rec.get("area") or ""),
         str(rec.get("title") or ""),
         str(rec.get("url") or ""),
     ]).lower()
+    compact = re.sub(r"-+co-+|-+county-+", "-", haystack)
+    compact = re.sub(r"dublin-d(\d{1,2})(?![a-z0-9])", r"dublin-\1", compact)
+    return haystack, compact
+
+
+def _match_factor(rec: dict, factors: dict) -> float:
+    """Longest matching key wins, the same rule [commute.times] uses."""
+    lookup = {str(k).lower(): v for k, v in factors.items()}
+    if not lookup:
+        return 1.0
+    haystacks = _slug_haystacks(rec)
+    for key in sorted(lookup, key=len, reverse=True):
+        if any(key in h for h in haystacks):
+            try:
+                return float(lookup[key])
+            except (TypeError, ValueError):
+                return 1.0
+    return 1.0
+
+
+def commute_from_distance(rec: dict, cfg: dict) -> int | None:
+    """One-way minutes to the office, from the listing's own point.
+
+    Straight-line km is exact and free — no routing API, no key — but it is not
+    travel time, and the error is not a constant: against the old Damastown
+    table Bray read 18 km for a 45-minute run (2.5x) while Navan read 45 km for
+    45 minutes (1.0x). So the estimate is
+
+        base_minutes + km x minutes_per_km x corridor factor
+
+    which is coarse by construction. The compensation is that it is applied per
+    listing rather than per town, and a corridor that misbehaves costs one line
+    in [commute.factors] instead of an entry for every town on the map.
+
+    Returns None when the model is not configured or the listing has no point,
+    so [commute.times] can answer instead.
+    """
+    commute = cfg.get("commute", {})
+    coords = commute.get("destination_coords") or []
+    per_km = commute.get("minutes_per_km") or 0
+    lat, lng = rec.get("lat"), rec.get("lng")
+    if len(coords) != 2 or not per_km or lat is None or lng is None:
+        return None
+    try:
+        km = haversine_km(lat, lng, coords[0], coords[1])
+        minutes = float(commute.get("base_minutes") or 0) + km * float(per_km)
+        minutes *= _match_factor(rec, commute.get("factors") or {})
+        return max(1, round(minutes))
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def commute_minutes(rec: dict, cfg: dict) -> int | None:
+    """One-way minutes to the office.
+
+    Distance first: when [commute] carries destination_coords and
+    minutes_per_km, the listing's own point answers directly and no town has to
+    be listed by hand.
+
+    If that model is configured but a listing has no point, the answer is None
+    — unless legacy_table_fallback is on. The [commute.times] table was measured
+    to the previous office, so using it silently would rank a listing on a
+    number that has since changed meaning.
+
+    The table remains available for a config that has not moved office: its keys
+    are matched as substrings of the listing URL, title and area. An exact key
+    match would never fire: Daft's area slug is the whole address (e.g.
+    'maryfield-drive-artane-dublin-5'), so the key has to be found within it
+    rather than equalled. Longest key wins, so 'dunboyne-meath' beats a shorter
+    one.
+
+    Returns None when nothing knows, which scores neutrally and raises a note
+    rather than inventing a number.
+    """
+    by_distance = commute_from_distance(rec, cfg)
+    if by_distance is not None:
+        return by_distance
+
+    commute_cfg = cfg.get("commute", {})
+    # When the distance model is configured, a missing point means "unknown" —
+    # not "fall back to a table measured to the OLD office". Presenting a stale
+    # 38 minutes as if it were current is the one outcome worse than admitting
+    # the gap, because it silently ranks that listing as viable.
+    model_on = bool(commute_cfg.get("destination_coords")) and \
+        bool(commute_cfg.get("minutes_per_km"))
+    if model_on and not commute_cfg.get("legacy_table_fallback", False):
+        return None
+
+    table = commute_cfg.get("times") or {}
+    if not table:
+        return None
+    lookup = {str(k).lower(): v for k, v in table.items()}
+
+    haystack, compact = _slug_haystacks(rec)
 
     # Daft spells the county "co-<county>" INSIDE the slug:
     #     4-beechmount-grove-navan-co-meath
@@ -786,9 +1087,6 @@ def commute_minutes(rec: dict, cfg: dict) -> int | None:
     # Normalising the haystack, rather than rewriting fifty keys, keeps the keys
     # readable and keeps them unambiguous: "navan-meath" cannot be confused with
     # Navan Road in Dublin 7, whereas a bare "navan" could.
-    compact = re.sub(r"-+co-+|-+county-+", "-", haystack)
-    # Dublin postal districts are written both ways — "dublin-15" and "dublin-d15".
-    compact = re.sub(r"dublin-d(\d{1,2})(?![a-z0-9])", r"dublin-\1", compact)
     haystacks = (haystack, compact)
 
     for key in sorted(lookup, key=len, reverse=True):
@@ -1014,14 +1312,19 @@ def score_listing(rec: dict, cfg: dict, medians: dict[str, float],
         w_commute = s.get("w_commute", 0)
         minutes = commute_minutes(rec, cfg)
         days = int(commute_cfg.get("days_per_week", 0) or 0)
+        label = str(commute_cfg.get("mode") or "drive")
         if minutes is None:
             pts_commute = round(w_commute * 0.5)   # mid-table, not a guess
-            # A note, not a flag: a missing table entry is a configuration gap
-            # in daftcron, not a risk signal about the listing, so it must not
+            # A note, not a flag: a missing number is a configuration gap in
+            # daftcron, not a risk signal about the listing, so it must not
             # attract the scam penalty.
-            reasons.append(
-                f"commute unknown for '{rec['area'] or '?'}' — add to [commute.times]"
-            )
+            if commute_cfg.get("destination_coords") and (
+                    rec.get("lat") is None or rec.get("lng") is None):
+                reasons.append("commute unknown — ad page gave no coordinates")
+            else:
+                reasons.append(
+                    f"commute unknown for '{rec['area'] or '?'}' — add to [commute.times]"
+                )
         else:
             ideal = float(commute_cfg.get("ideal_minutes", 15) or 15)
             worst = float(commute_cfg.get("max_minutes", 60) or 60)
@@ -1034,9 +1337,9 @@ def score_listing(rec: dict, cfg: dict, medians: dict[str, float],
                 pts_commute = round(w_commute * (1 - (minutes - ideal) / span))
             if days:
                 hours = round(minutes * 2 * days * 46 / 60)
-                reasons.append(f"{minutes} min drive × {days} days ≈ {hours} h/yr")
+                reasons.append(f"{minutes} min {label} × {days} days ≈ {hours} h/yr")
             else:
-                reasons.append(f"{minutes} min drive")
+                reasons.append(f"{minutes} min {label}")
 
     # ── rail access ──────────────────────────────────────────────────────────
     # ADDED at the end, not weighted in the middle, and that distinction is the
@@ -2110,6 +2413,7 @@ def score_and_alert(conn, cfg, records, dry_run, source, fetched=0, harvested=0)
     alerts: list[tuple[int, dict, list[str], list[str]]] = []
 
     for rec in records:
+        enrich_coordinates(cfg, rec)
         ok, why = passes_filters(rec, cfg)
         if not ok:
             store(conn, rec)          # remember it so we never re-check it
@@ -2145,14 +2449,97 @@ def score_and_alert(conn, cfg, records, dry_run, source, fetched=0, harvested=0)
     return alerts, alerted
 
 
+def cmd_ingest_search(args, cfg) -> None:
+    """Find new listings through Daft's search API, score them, and alert.
+
+    The email route depends on Daft mailing you; the search API depends only on
+    the ads existing. Same downstream: passes_filters -> score_listing ->
+    Telegram, so nothing about the output changes.
+    """
+    daft = cfg["daft"]
+    conn = open_db()
+    known = existing_ids(conn)
+
+    stubs = search_stubs(cfg)
+    fresh = [s for s in stubs if s["id"] not in known]
+    log(f"search: {len(stubs)} ad(s) match the filters, {len(fresh)} new")
+
+    if not fresh:
+        conn.execute(
+            "INSERT INTO runs (ts, harvested, fetched, new, alerted, mode) VALUES (?,?,?,?,?,?)",
+            (now_iso(), len(stubs), 0, 0, 0, "search"),
+        )
+        conn.commit()
+        conn.close()
+        return
+
+    # Newest first, and capped: one detail fetch per new ad at ~1s each, so an
+    # uncapped first run against a full market would walk straight into the
+    # run_timeout watchdog. Whatever is left over is still unknown next time,
+    # so it is picked up then rather than lost.
+    cap = int(daft.get("max_details_per_run", 120) or 0)
+    batch = fresh[:cap] if cap else fresh
+    if len(fresh) > len(batch):
+        log(f"  capped at {len(batch)} this run — "
+            f"{len(fresh) - len(batch)} left for the next")
+
+    records: list[dict] = []
+    for i, stub in enumerate(batch, 1):
+        rec = fetch_detail(cfg, stub["id"], stub["url"])
+        if rec:
+            records.append(rec)
+        if i % 20 == 0:
+            log(f"  {i}/{len(batch)} fetched")
+        time.sleep(float(daft.get("request_delay_seconds", 1.0) or 0))
+
+    if not records:
+        log("search: nothing could be fetched — ads may have gone")
+        conn.execute(
+            "INSERT INTO runs (ts, harvested, fetched, new, alerted, mode) VALUES (?,?,?,?,?,?)",
+            (now_iso(), len(stubs), 0, 0, 0, "search"),
+        )
+        conn.commit()
+        conn.close()
+        return
+
+    alerts, alerted = score_and_alert(
+        conn, cfg, records, args.dry_run, "search",
+        fetched=len(records), harvested=len(stubs),
+    )
+    log(f"search complete: {len(records)} fetched, {len(alerts)} above "
+        f"threshold, {alerted} alerted")
+    if args.dry_run:
+        log("(dry run — nothing sent)")
+
+    write_report(conn, cfg)
+    conn.close()
+
+
 def cmd_ingest(args, cfg) -> None:
     """Read Daft alert emails, score them, and alert.
 
-    Source comes from ingest.source: "email" reads .eml files from a folder,
-    "imap" reads them straight from the mailbox.
+    Source comes from ingest.source:
+      "imap"   read the mailbox (needs Daft to be mailing you)
+      "email"  read .eml files from a folder
+      "search" ask Daft's own search API — no mail involved
     """
     ingest_cfg = cfg.get("ingest", {})
     source = ingest_cfg.get("source", "email")
+    if source == "search":
+        # Same acknowledgement the sitemap `scan` demands, for the same reason:
+        # this is an automated retrieval to populate a database, which daft.ie's
+        # terms-of-use clause (c)/(d) prohibits. It is available because the
+        # operator decided the trade-off, not because it slipped in unnoticed.
+        if not (ingest_cfg.get("accept_automated_access")
+                or getattr(args, "force", False)):
+            log("search source is DISABLED. It queries daft.ie's search API, "
+                "which its terms-of-use prohibit (clause c/d).")
+            log("  If you accept that, set ingest.accept_automated_access = true "
+                "in config.toml.")
+            log("  Or:  daftcron.py ingest --force")
+            return
+        cmd_ingest_search(args, cfg)
+        return
 
     messages: list[tuple[str, str, str]] = []
     mail_dir: Path | None = None
@@ -2745,6 +3132,203 @@ def cmd_telegram_id(args, cfg) -> None:
         print("Or re-run with --write to have it done for you.\n")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Schedule (launchd)
+# ─────────────────────────────────────────────────────────────────────────────
+
+LAUNCHD_LABEL = "ie.atensai.daftcron"
+LAUNCHD_INTERVAL_SECONDS = 900
+
+
+def launchd_plist_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+
+
+def _schedule_python() -> str:
+    """The interpreter to put in the job: stable, and 3.11+.
+
+    /opt/homebrew/bin/python3 is a symlink that survives patch upgrades, which
+    sys.executable is not — that resolves to a versioned Cellar path that stops
+    existing the next time Homebrew bumps Python. /usr/bin/python3 is refused
+    because it is 3.9 on macOS and has no tomllib.
+    """
+    for candidate in ("/opt/homebrew/bin/python3", sys.executable):
+        if not candidate or candidate.startswith("/usr/bin/"):
+            continue
+        if not Path(candidate).exists():
+            continue
+        try:
+            out = subprocess.run(
+                [candidate, "-c", "import sys;print('%d.%d' % sys.version_info[:2])"],
+                capture_output=True, text=True, timeout=10,
+            ).stdout.strip()
+            major, _, minor = out.partition(".")
+            if int(major) == 3 and int(minor or 0) >= 11:
+                return candidate
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+    return sys.executable
+
+
+def launchd_plist_text(root: Path) -> str:
+    """The job definition, with THIS copy's absolute paths written in.
+
+    launchd has no working directory until it starts a process, so every path
+    here is absolute — and that is exactly what breaks when the project folder
+    moves. The job keeps firing at the old location, Python exits 2 with
+    "can't open file", and the only evidence lands in a log file that the moved
+    copy never reads. That happened to this project: the folder moved on
+    2026-11-12 and the feed was dead for four weeks while launchd reported
+    nothing but an exit code.
+
+    Generating the file from the running script's own location makes a move one
+    command: `daftcron.py install-schedule`.
+    """
+    root_s = str(root.resolve())
+    esc = (root_s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+    python = _schedule_python()
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  daftcron — launchd job for macOS.  GENERATED by `daftcron.py install-schedule`.
+
+  Every path below is absolute because launchd requires it. If this project
+  folder is ever moved or renamed, the job silently points at the old location
+  and fails with exit 2 on every interval — run install-schedule again from the
+  new location to rewrite it.
+
+  Install:
+    python3 daftcron.py install-schedule
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCHD_LABEL}</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <!-- Must be Python 3.11+. NOT /usr/bin/python3, which is 3.9 on macOS
+             and has no tomllib, so the job would fail silently every run. -->
+        <string>{python}</string>
+        <string>{esc}/daftcron.py</string>
+        <string>ingest</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>{esc}</string>
+
+    <!-- launchd starts jobs with a minimal PATH. daftcron shells out to curl
+         and to security(1) for the Keychain, so make sure both are reachable. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <!-- Every 15 minutes while the machine is awake.
+
+         launchd does NOT run jobs while asleep, but a StartInterval job that
+         comes due during sleep fires ONCE on wake — so the overnight and
+         lunchtime gaps are caught up automatically. Combined with RunAtLoad
+         (which fires at login and after a reboot), that covers "run when the
+         system powers up".
+
+         Cost is negligible: when there is nothing new the run exits in a few
+         seconds. -->
+    <key>StartInterval</key>
+    <integer>{LAUNCHD_INTERVAL_SECONDS}</integer>
+
+    <!-- Also run once when the job loads, so a reboot catches up promptly. -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>{esc}/out/daftcron.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>{esc}/out/daftcron.err</string>
+
+    <!-- Keep it well-behaved if the machine is under load. -->
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>
+"""
+
+
+def installed_schedule_job() -> dict | None:
+    """The job as launchd currently has it, or None if it is not installed."""
+    try:
+        with open(launchd_plist_path(), "rb") as fh:
+            return plistlib.load(fh)
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return None
+
+
+def _launchctl(*argv: str) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            ["launchctl", *argv], capture_output=True, text=True, timeout=30
+        )
+        return proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, f"{type(exc).__name__}: {exc}"
+
+
+def cmd_install_schedule(args, cfg) -> None:
+    """Write the launchd job so it points at THIS copy, and (re)load it."""
+    path = launchd_plist_path()
+    out_dir = ROOT / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    text = launchd_plist_text(ROOT)
+    path.write_text(text, encoding="utf-8")
+    # Keep the tracked copy in the repo honest, so it never drifts from what is
+    # actually loaded on this machine.
+    repo_copy = ROOT / f"{LAUNCHD_LABEL}.plist"
+    if repo_copy.exists() and not args.no_repo_copy:
+        repo_copy.write_text(text, encoding="utf-8")
+    log(f"wrote {path}")
+
+    if not shutil.which("launchctl"):
+        log("launchctl not found — not macOS? Wrote the plist but did not load it.")
+        return
+
+    uid = os.getuid()
+    _launchctl("bootout", f"gui/{uid}/{LAUNCHD_LABEL}")      # ok if not loaded
+    _launchctl("unload", str(path))                          # older macOS
+    code, out = _launchctl("bootstrap", f"gui/{uid}", str(path))
+    if code != 0:
+        code, out = _launchctl("load", "-w", str(path))
+    if code != 0:
+        log(f"! could not load the job: {out}")
+        log(f"  try by hand:  launchctl load -w {path}")
+        return
+    _launchctl("enable", f"gui/{uid}/{LAUNCHD_LABEL}")
+
+    loaded, listing = _launchctl("list")
+    row = next((l for l in listing.splitlines() if LAUNCHD_LABEL in l), None)
+    if not row:
+        log("! plist written but launchd does not list the job — check "
+            f"`launchctl list | grep {LAUNCHD_LABEL}`")
+        return
+    log(f"loaded — job now runs {ROOT / 'daftcron.py'} every "
+        f"{LAUNCHD_INTERVAL_SECONDS // 60} minutes")
+    log(f"  output: {out_dir / 'daftcron.log'} and daftcron.err")
+
+
+def cmd_uninstall_schedule(args, cfg) -> None:
+    uid = os.getuid()
+    _launchctl("bootout", f"gui/{uid}/{LAUNCHD_LABEL}")
+    _launchctl("unload", str(launchd_plist_path()))
+    path = launchd_plist_path()
+    if path.exists() and not args.keep:
+        path.unlink()
+        log(f"removed {path}")
+    log("job unloaded — nothing runs automatically")
+
+
 def cmd_status(args, cfg) -> None:
     """One-page readiness check. Never prints a credential."""
     ok, warn, bad = "\u2713", "!", "\u2717"
@@ -2809,7 +3393,29 @@ def cmd_status(args, cfg) -> None:
 
     # ── schedule ─────────────────────────────────────────────────────────────
     print("\nschedule")
-    job = cfg.get("_launchd_label", "ie.atensai.daftcron")
+    job = cfg.get("_launchd_label", LAUNCHD_LABEL)
+    # Prove the job points HERE before trusting anything else it reports. A
+    # loaded job that runs some other copy — or a folder that no longer exists —
+    # still looks "loaded", and its exit code only says 2, which reads like a
+    # crash rather than "wrong directory". That misdiagnosis is why a moved
+    # project went unnoticed for weeks.
+    job_plist = installed_schedule_job()
+    job_script = None
+    if job_plist:
+        for arg in job_plist.get("ProgramArguments") or []:
+            if str(arg).endswith("daftcron.py"):
+                job_script = str(arg)
+                break
+    expected = (ROOT / "daftcron.py").resolve()
+    if job_plist and job_script and Path(job_script).resolve() != expected:
+        exists = "exists" if Path(job_script).exists() else "does not exist"
+        print(f"  {bad} job points at a DIFFERENT copy ({exists}):")
+        print(f"      {job_script}")
+        print(f"      this copy is {expected}")
+        print("      fix:  python3 daftcron.py install-schedule")
+    elif not job_plist and shutil.which("launchctl"):
+        print(f"  {warn} no job installed at {launchd_plist_path()}")
+        print("      fix:  python3 daftcron.py install-schedule")
     if not shutil.which("launchctl"):
         print(f"  {warn} launchctl not found — not macOS?")
     else:
@@ -2834,7 +3440,7 @@ def cmd_status(args, cfg) -> None:
                 print(f"  {ok} loaded — has not run yet")
             else:
                 print(f"  {bad} loaded — LAST RUN FAILED (exit {code})")
-                print("      check:  cat out/daftcron.err")
+                print(f"      check:  tail {(ROOT / 'out' / 'daftcron.err')}")
             if pid:
                 print(f"      running right now as pid {pid}")
             if DB_PATH.exists():
@@ -3032,6 +3638,9 @@ def main() -> None:
 
     p_ingest = sub.add_parser("ingest", help="parse Daft alert emails (recommended)")
     p_ingest.add_argument("--dry-run", action="store_true", help="do not send alerts")
+    p_ingest.add_argument("--force", action="store_true",
+                          help="acknowledge the terms-of-use conflict for "
+                               "ingest.source = \"search\"")
 
     sub.add_parser("check-imap", help="verify mailbox access without processing")
 
@@ -3040,6 +3649,17 @@ def main() -> None:
                       help="write it into secrets.toml (only if exactly one chat)")
 
     sub.add_parser("status", help="readiness check: what is wired, what is not")
+
+    p_install = sub.add_parser(
+        "install-schedule",
+        help="(re)install the launchd job so it points at THIS copy")
+    p_install.add_argument("--no-repo-copy", action="store_true",
+                           help="do not refresh the tracked .plist in the repo")
+
+    p_uninstall = sub.add_parser("uninstall-schedule",
+                                 help="unload the launchd job and remove the plist")
+    p_uninstall.add_argument("--keep", action="store_true",
+                             help="leave the .plist file in place")
 
     sub.add_parser("cadence", help="how often Daft sends alerts, and can we read them")
 
@@ -3087,6 +3707,8 @@ def main() -> None:
         "check-imap": cmd_check_imap,
         "telegram-id": cmd_telegram_id,
         "status": cmd_status,
+        "install-schedule": cmd_install_schedule,
+        "uninstall-schedule": cmd_uninstall_schedule,
         "cadence": cmd_cadence,
         "enquiry": cmd_enquiry,
         "dump-email": cmd_dump_email,

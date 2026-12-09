@@ -43,7 +43,22 @@
 #     an explicit --force and is not recommended.
 #
 [ingest]
-source = "imap"          # "email" (folder) or "imap" (mailbox)
+# "search" asks Daft's own search API for ads matching the filters below. It is
+# the default now: it needs no mail from Daft, so it keeps working when a saved
+# search goes quiet — which is what happened here, with the newest alert
+# 2026-10-23 and nothing after it.
+#
+# "imap"   read the mailbox (needs Daft to still be emailing you)
+# "email"  read .eml files dropped in a folder
+source = "search"
+
+# The search route queries daft.ie's own search API — an automated retrieval
+# used to populate this database, which its terms-of-use prohibit (clause (c)
+# and (d) quoted in README.md). The sitemap `scan` has always demanded --force
+# for the same reason; this is that acknowledgement, recorded in the config
+# instead of on a command line. Set it back to false to make `ingest` refuse.
+accept_automated_access = true
+
 email_dir = "mail"        # relative to this folder, or an absolute path
 keep_processed = true     # move handled .eml files to mail/processed/
 
@@ -119,6 +134,24 @@ baseline_pages = 20
 # Politeness delay between listing fetches, in seconds. Do not set below 0.5.
 request_delay_seconds = 1.0
 
+# ── Search API (used when ingest.source = "search") ──
+# Pages of 50 results to pull per run. Six covers the whole market for the
+# eight counties below (~285 ads) — the API does the filtering, so this is far
+# cheaper than the sitemap route. Lower it if you widen the filters a lot.
+search_max_pages = 6
+
+# Most ad pages to fetch in one run. Each new ad costs one request at
+# request_delay_seconds, and the run_timeout_minutes watchdog kills anything
+# slower than 10 minutes, so this catches a first run against a full market
+# without tripping it. Whatever is left over is still unseen next run.
+max_details_per_run = 120
+
+# Fetch each new listing's ad page once, to read its coordinates (`point`).
+# The search API returns no point, and the alert email never did either, so
+# without this the commute can only be guessed from the address slug. One
+# request per NEW listing, spaced by the delay above — not per page of results.
+fetch_details = true
+
 # Optional cheap prefilter: only fetch ads whose URL slug contains one of these
 # strings. Country-wide scans get roughly 5-10x fewer detail fetches.
 # Leave empty ([]) to fetch everything.
@@ -183,9 +216,9 @@ max_beds = 4
 # it was returning all of Ireland. So the filter lives here until the saved
 # search itself is given a location.
 #
-# The list below is a coarse envelope for a ~1 hour drive to IBM Damastown.
-# It is deliberately generous at the edges and is refined by [commute.times],
-# which is the precise instrument. Counties wholly outside the radius (Cork,
+# The list below is a coarse envelope for a ~1 hour trip to the office.
+# It is deliberately generous at the edges and is refined by [commute], which
+# is the precise instrument. Counties wholly outside the radius (Cork,
 # Galway, Mayo, Clare, Kerry, Sligo, Waterford, Limerick, Donegal, Wexford,
 # Carlow, Cavan, Monaghan, Longford, Roscommon, Tipperary, Leitrim) are out.
 counties = [
@@ -268,48 +301,79 @@ min_sane_price = 500
 scam_price_ratio = 0.6
 
 # ─────────────────────────────────────────────────────────────────────────────
-# COMMUTE — the drive, for a hybrid week
+# COMMUTE — getting to the office
 #
 # Often the largest hidden cost of a move. 20 extra minutes each way, three
 # days a week, is roughly 90 hours a year — and that is before fuel, wear and
 # the fact that a bad M3 morning is not a linear cost.
 #
-# Why a lookup table rather than a routing API: the candidate areas are a small
-# fixed set, one table entry takes seconds, and it costs nothing at runtime.
-# More importantly you can enter RUSH-HOUR times, which is what you actually
-# drive — a routing API would need a departure-time parameter to match, and
-# would need a key.
+# HOW IT IS MEASURED, and why it is only a straight line:
 #
-# ⚠ The values below are APPROXIMATE, off-peak, and unverified. Replace them
-#   with real Google Maps times at the hour you actually commute. Until an area
-#   is listed, listings there score neutrally and carry a flag, so you can see
-#   the gap rather than receive a confident wrong number.
+# Every ad page carries a point, and the office is one coordinate, so distance
+# is exact, free, and needs no routing API and no key. Minutes are
 #
-# Keys must match the area slug in the listing URL:
-#   .../for-rent/some-house-navan-meath/123456  ->  "navan-meath"
+#     base_minutes + km × minutes_per_km × corridor factor
+#
+# ⚠ That is coarse by construction, and the error is not a constant. Measured
+#   against the old Damastown table, Bray read 18 km for a 45-minute run (2.5×)
+#   while Navan read 45 km for 45 minutes (1.0×). [commute.factors] absorbs the
+#   corridors you actually know; leave the rest at 1.0 rather than guessing.
+#
+# [commute.times] further down is the old slug-keyed lookup. It is consulted
+# only for a listing with no coordinates, and its numbers were measured to the
+# OLD office — a record of those runs, not current truth.
 # ─────────────────────────────────────────────────────────────────────────────
 [commute]
 enabled = true
-destination = "IBM Damastown"   # change if your site differs
+destination = "Google EU HQ"   # change if your site differs
 # Used to build the one-tap directions link in each alert and in the report.
 # A text query, so Google resolves it — no latitude/longitude needed.
 #
-# Must be the name Google actually recognises. The previous value,
-# "IBM Technology Campus, Damastown, Dublin 15", did not match exactly and
-# Google stopped to ask "did you mean...?" before routing. The string below is
-# the one selected from that prompt, so it now goes straight to directions.
-# To change it: navigate once in Google Maps, then copy the place name it shows.
-destination_query = "IBM Campus - Building 4, Damastown Industrial Park, Dublin, Ireland"
-days_per_week = 3           # days you actually drive in
-# Set from your own statement that a ~1 hour radius is acceptable, with Navan
-# (25 min) as the comfortable reference point. A commute at max_minutes scores
-# nothing; 60 min therefore still earns a little, and 70 min scores zero.
+# Must be the name Google actually recognises: a near-miss makes Google stop at
+# "did you mean...?" before routing. To change it, navigate once in Google Maps
+# and copy the place name it shows.
+destination_query = "Google EU HQ, Barrow Street, Dublin 4"
+# Gordon House, Barrow Street. Used for the distance check; no geocoding call.
+destination_coords = [53.3397, -6.2375]
+# The straight-line model. minutes_per_km is line-haul; base_minutes is the
+# fixed cost of any trip (walk to the stop, wait, walk in at the far end).
+# Without the base, 2 min/km would put Navan at two hours on its own.
+base_minutes = 10
+minutes_per_km = 1.3
+mode = "commute"            # labels the score line: "commute" or "drive"
+days_per_week = 3           # days you actually travel in
+# A trip at max_minutes scores nothing. These still describe a city-centre
+# office: Navan comes out near 80 minutes from Barrow Street and therefore
+# scores zero, which is the same conclusion [rail] already reaches about Navan
+# and the city.
 ideal_minutes = 25          # at or under this: full marks
 max_minutes = 70            # at or over this: zero
 
+# The old slug-keyed [commute.times] table was measured to IBM Damastown. When
+# the distance model above is configured, a listing with no point scores
+# NEUTRAL rather than borrowing a stale drive time — set this to true only if
+# you have moved that table over to the new office yourself.
+legacy_table_fallback = false
+
+[commute.factors]
+# Multipliers on km × minutes_per_km, matched as substrings of the address slug
+# the same way [commute.times] is. 1.0 is the baseline. These encode the shape
+# of the corridor, not a timetable, and they are ESTIMATES.
+"bray"       = 1.25   # coast road and DART: no motorway, slow last 6 km
+"greystones" = 1.15
+"swords"     = 1.10   # M1 is quick; the tunnel and the city approach are not
+"navan"      = 1.20   # no station — bus, or M3 Parkway plus a drive
+"drogheda"   = 0.95   # commuter rail the whole way in
+"dundalk"    = 0.95
+"maynooth"   = 0.90   # Maynooth line is the best of the western options
+"naas"       = 0.90
+"newbridge"  = 0.90
+
 [commute.times]
-# One-way drive minutes to IBM Damastown in the MORNING PEAK, keyed on a
-# fragment of the address slug and matched as a substring.
+# LEGACY — one-way drive minutes to IBM Damastown in the MORNING PEAK, keyed on
+# a fragment of the address slug and matched as a substring. Only consulted for
+# a listing with no coordinates; the numbers describe the old office, not this
+# one.
 #
 # ⚠ HOW MATCHING WORKS — this was broken, so please read it.
 # Daft spells the county "co-<county>" inside the slug:

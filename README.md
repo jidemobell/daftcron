@@ -68,8 +68,10 @@ feed rather than the thing providing speed.
 - **Seller type, view count, description.** Absent, so the private-seller and
   thin-listing scam heuristics cannot fire. The price-versus-area-median check
   still works, and that is the strongest signal anyway.
-- **Coordinates.** The Eircode is present, which is why the commute table is keyed
-  on the address slug rather than on lat/lng.
+- **Coordinates.** The alert email carries the Eircode but no point. The ad page
+  does carry one, so `daft.fetch_details` spends a single polite request per new
+  listing to read it — that is what lets the commute be measured from the
+  listing instead of guessed from the address slug.
 
 **Order matters.** The photo link comes first, then the details, then a second
 "VIEW THIS AD" link to the same ad. The parser reads the block *between* those two
@@ -298,14 +300,31 @@ Telegram, the message lands on your phone regardless of what runs where.
 ### Installing the launchd job
 
 ```sh
-cp ie.atensai.daftcron.plist ~/Library/LaunchAgents/
-launchctl load -w ~/Library/LaunchAgents/ie.atensai.daftcron.plist
+python3 daftcron.py install-schedule
 launchctl list | grep daftcron     # confirm it registered
 ```
 
-The job runs `ingest` **hourly**. When there are no new emails it exits in
-seconds, so the interval is cheap. It also runs once at login (`RunAtLoad`), and
-survives reboots — macOS loads everything in `~/Library/LaunchAgents` at login.
+Everything the job needs is an **absolute path** — launchd has no working
+directory of its own — so the plist is generated from wherever this copy of the
+script actually lives rather than hand-edited. That matters: if you move or
+rename the project folder, a hand-written job keeps firing at the old path,
+Python exits `2` with `can't open file`, and the only trace lands in a log the
+moved copy never reads. This project lost four weeks to exactly that.
+
+So after any move, run `install-schedule` again from the new location.
+`status` checks for the mismatch and says so if you forget:
+
+```
+✗ job points at a DIFFERENT copy (does not exist):
+    /old/place/daftcron.py
+    this copy is /new/place/daftcron.py
+    fix:  python3 daftcron.py install-schedule
+```
+
+The job runs `ingest` **every 15 minutes**. When there are no new emails it
+exits in seconds, so the interval is cheap. It also runs once at login
+(`RunAtLoad`), and survives reboots — macOS loads everything in
+`~/Library/LaunchAgents` at login.
 
 ---
 
@@ -368,8 +387,8 @@ launchctl kickstart -p gui/$(id -u)/ie.atensai.daftcron
 ### Stop or restart it
 
 ```sh
-launchctl unload -w ~/Library/LaunchAgents/ie.atensai.daftcron.plist   # stop
-launchctl load -w   ~/Library/LaunchAgents/ie.atensai.daftcron.plist   # start
+python3 daftcron.py install-schedule       # rewrite + reload (use after moving)
+python3 daftcron.py uninstall-schedule     # unload and remove the plist
 ```
 
 ### Diagnosing the parts
@@ -406,11 +425,14 @@ a reboot, it is the startup race and the next hourly run will be fine.
   The code therefore shells out to `curl` without that flag. Both behaviours
   were verified flag-by-flag on 2026-10-02.
 
-## One thing deliberately not built
+## Commute: a straight line, not a timetable
 
-- **Commute times.** The scoring covers price, BER, value, freshness and risk.
-  Travel time to a fixed destination needs a routing API and a key; the
-  `lat`/`lng` fields are already captured for when that is wanted.
+- **Commute times.** Distance from the listing's point to the office is exact
+  and free — no routing API, no key. Minutes are
+  `base_minutes + km × minutes_per_km × corridor factor`, which is coarse: Bray
+  and Navan sit at opposite ends of its error (2.5× and 1.0× against known drive
+  times). `[commute.factors]` is where that gets corrected. A real travel time
+  would need a depart-at parameter and a key, which is why it is not here.
 
 ---
 
