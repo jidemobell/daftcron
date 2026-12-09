@@ -526,7 +526,26 @@ def _county_area_from_url(url: str) -> tuple[str, str]:
     words = [w for w in slug.split("-")
              if w and w not in COUNTY_SHAPE_IDS and w not in ("co", "county")
              and not w.isdigit()]
-    area = words[-1] if words else ""
+
+    # The town sits immediately before the county marker: 'drogheda-co-louth',
+    # 'cullahill-co-laois'. That is the natural geocoding key and it is shared
+    # by every ad in the town, so one lookup serves them all.
+    area = ""
+    # A trailing postal district is the most specific thing the slug offers:
+    # '...-dublin-6' means Dublin 6, and 'dublin 6' geocodes well.
+    district = re.search(r"-([a-z]+)-(\d+)$", slug)
+    if district:
+        area = f"{district.group(1)} {district.group(2)}"
+    if not area:
+        tail_words = slug.split("-")
+        for index, word in enumerate(tail_words):
+            if word == county.lower() and index:
+                area = tail_words[index - 1]
+                break
+    if not area:
+        generic = {"city", "road", "street", "avenue", "lane", "close", "court"}
+        area = next((w for w in reversed(words) if w not in generic),
+                    words[-1] if words else "")
     return (county.capitalize() if county else ""), area
 
 
@@ -595,43 +614,33 @@ def parse_search_listing(inner: dict, url: str) -> dict | None:
     }
 
 
-def geocode_place(conn: sqlite3.Connection, place: str, county: str,
-                  user_agent: str, area: str = "",
-                  delay: float = 1.1) -> tuple[float | None, float | None]:
-    """Coordinates for a place name via OSM, cached forever.
+def geocode_place(conn: sqlite3.Connection, area: str, county: str,
+                  user_agent: str, delay: float = 1.1
+                  ) -> tuple[float | None, float | None]:
+    """Town coordinates via OSM, cached forever.
 
-    `place` is the ad's title, because the slug alone loses the street: the
-    last token of '...-37-bolton-street-north-dublin-city-dublin-1' is 'city',
-    which geocodes to nothing useful, while the title carries the full address.
+    Keyed on the town, not the ad, because every listing in a town needs the
+    same approximate point and OSM's usage policy is explicitly against bulk
+    lookups: per-ad querying got us throttled with 429s within one run. The
+    district ("dublin 6") or the town before the county marker ("drogheda") is
+    specific enough to separate a 20-minute commute from a 90-minute one, which
+    is all the score needs.
 
-    Irish house numbers are sparsely mapped in OSM, so an exact address
-    frequently returns nothing at all — '207 Rathmines Road Upper' does not
-    resolve. The query therefore widens in stages: exact address, then the same
-    with any 'Flat 2,' / 'Apartment 4,' prefix removed, then the town, then the
-    county. A county centroid is a poor coordinate but an honest one, and it
-    scores a long commute as long rather than as unknown.
+    Falls back to the county centroid, which is coarse but honest — it scores a
+    long commute as long rather than as unknown.
 
-    Cached on the original text, so each ad is looked up once in its lifetime
-    and only genuinely new ads cost a request after the first run.
+    Returns (None, None) rather than guessing.
     """
-    place = (place or "").strip()[:120]
-    if not place:
+    area = (area or "").strip()
+    if not area:
         return None, None
-    suffix = f", {county}, Ireland" if county else ", Ireland"
-    key = place + suffix
-
+    key = f"{area}|{county}"
     row = conn.execute("SELECT lat, lng FROM geocache WHERE query = ?",
                        (key,)).fetchone()
     if row and row["lat"] is not None:
         return row["lat"], row["lng"]
 
-    candidates = [key]
-    stripped = re.sub(r"^(flat|apartment|apt|unit|studio)[^,]*,\s*", "", place,
-                      flags=re.I)
-    if stripped != place:
-        candidates.append(stripped + suffix)
-    if area:
-        candidates.append(f"{area}{suffix}")
+    candidates = [f"{area}, {county}, Ireland" if county else f"{area}, Ireland"]
     if county:
         candidates.append(f"{county}, Ireland")
 
@@ -658,11 +667,6 @@ def geocode_place(conn: sqlite3.Connection, place: str, county: str,
             conn.commit()
             return lat, lng
     return None, None
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Stage 1 — harvest the sitemap
-# ─────────────────────────────────────────────────────────────────────────────
 
 
 def harvest(cfg: dict, pages: int) -> dict[int, dict]:
@@ -2717,9 +2721,8 @@ def cmd_ingest_search(args, cfg) -> None:
             rec = parse_search_listing(stub["raw"], stub["url"])
             if not rec:
                 continue
-            lat, lng = geocode_place(conn, rec["title"] or rec["area"],
-                                     rec["county"], daft["user_agent"],
-                                     area=rec["area"], delay=settle)
+            lat, lng = geocode_place(conn, rec["area"], rec["county"],
+                                     daft["user_agent"], delay=settle)
             if lat is not None:
                 rec["lat"], rec["lng"] = lat, lng
                 geocoded += 1
@@ -3574,7 +3577,7 @@ def cmd_geocode(args, cfg) -> None:
     user_agent = cfg["daft"]["user_agent"]
     delay = float(cfg["daft"].get("geocode_delay_seconds", 1.1) or 0)
     rows = conn.execute(
-        "SELECT id, title, area, county FROM listings "
+        "SELECT id, url, title, area, county FROM listings "
         "WHERE lat IS NULL OR lng IS NULL ORDER BY score DESC"
     ).fetchall()
     if not rows:
@@ -3586,12 +3589,16 @@ def cmd_geocode(args, cfg) -> None:
     filled = 0
     miss_streak = 0
     for i, row in enumerate(rows, 1):
-        lat, lng = geocode_place(conn, row["title"] or row["area"],
-                                 row["county"] or "", user_agent,
-                                 area=row["area"] or "", delay=delay)
+        # Re-derive the town rather than trusting what is stored: rows written
+        # before the slug parsing was fixed carry values like "city" or "road".
+        county, area = _county_area_from_url(row["url"] or "")
+        county = county or row["county"] or ""
+        area = area or row["area"] or ""
+        lat, lng = geocode_place(conn, area, county, user_agent, delay=delay)
         if lat is not None:
-            conn.execute("UPDATE listings SET lat=?, lng=? WHERE id=?",
-                         (lat, lng, row["id"]))
+            conn.execute(
+                "UPDATE listings SET lat=?, lng=?, county=?, area=? WHERE id=?",
+                (lat, lng, county, area, row["id"]))
             filled += 1
             miss_streak = 0
         else:
