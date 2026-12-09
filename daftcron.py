@@ -491,14 +491,36 @@ def _county_area_from_url(url: str) -> tuple[str, str]:
     The search API gives no place names, only primaryAreaId, and the ad page
     that would carry them is unreachable from a blocked host. The slug does
     carry them — '/for-rent/cullahill-co-laois/6740708' — so this reads them
-    back out. Longest county name wins, which is what keeps 'westmeath' from
-    matching as 'meath'.
+    back out.
+
+    Order matters. A bare substring search is not enough: Daft writes the
+    county explicitly as 'co-<county>', and a street called "Dublin Road" in
+    Drogheda would otherwise make a Louth ad look like a Dublin one. So the
+    explicit marker is trusted first, then a trailing county (which also covers
+    'dublin-6' style postal districts), and only then a bare match.
     """
-    compact = re.sub(r"-+co-+|-+county-+", "-", str(url).lower())
+    raw = str(url).lower()
+    compact = re.sub(r"-+co-+|-+county-+", "-", raw)
+
     county = ""
-    for name in COUNTY_SHAPE_IDS:
-        if name in compact and len(name) > len(county):
-            county = name
+    for marker in reversed(re.findall(r"-co-([a-z]+)", raw)):
+        if marker in COUNTY_SHAPE_IDS:
+            county = marker
+            break
+
+    if not county:
+        tail = re.sub(r"/\d+$", "", raw).rsplit("/", 1)[-1]
+        for name in sorted(COUNTY_SHAPE_IDS, key=len, reverse=True):
+            if tail == name or tail.endswith("-" + name) or \
+                    re.search(rf"-{name}-\d+$", tail):
+                county = name
+                break
+
+    if not county:
+        for name in sorted(COUNTY_SHAPE_IDS, key=len, reverse=True):
+            if f"-{name}" in compact:
+                county = name
+                break
 
     slug = compact.rsplit("/", 2)[-2] if compact.count("/") >= 2 else compact
     words = [w for w in slug.split("-")
@@ -3562,6 +3584,7 @@ def cmd_geocode(args, cfg) -> None:
 
     log(f"geocode: {len(rows)} listing(s) without a point")
     filled = 0
+    miss_streak = 0
     for i, row in enumerate(rows, 1):
         lat, lng = geocode_place(conn, row["title"] or row["area"],
                                  row["county"] or "", user_agent,
@@ -3570,6 +3593,17 @@ def cmd_geocode(args, cfg) -> None:
             conn.execute("UPDATE listings SET lat=?, lng=? WHERE id=?",
                          (lat, lng, row["id"]))
             filled += 1
+            miss_streak = 0
+        else:
+            miss_streak += 1
+            if miss_streak >= 8:
+                # OSM answers with 429 once you exceed its rate. Grinding on
+                # would spend the whole run being refused, and the run_timeout
+                # watchdog would kill it anyway. Stop cleanly; the rest are
+                # retried on the next run because misses are not cached.
+                log(f"geocode: {miss_streak} in a row unresolved — OSM is "
+                    "likely throttling. Stopping; rerun later.")
+                break
         if i % 25 == 0:
             conn.commit()
             log(f"  {i}/{len(rows)} — {filled} filled")
