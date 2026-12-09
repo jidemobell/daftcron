@@ -574,46 +574,65 @@ def parse_search_listing(inner: dict, url: str) -> dict | None:
 
 
 def geocode_place(conn: sqlite3.Connection, place: str, county: str,
-                  user_agent: str) -> tuple[float | None, float | None]:
+                  user_agent: str, area: str = "",
+                  delay: float = 1.1) -> tuple[float | None, float | None]:
     """Coordinates for a place name via OSM, cached forever.
 
     `place` is the ad's title, because the slug alone loses the street: the
     last token of '...-37-bolton-street-north-dublin-city-dublin-1' is 'city',
     which geocodes to nothing useful, while the title carries the full address.
 
-    Cached on that text, so each ad is looked up once in its lifetime and only
-    genuinely new ads cost a request after the first run. A first run against a
-    full market is therefore one request per ad at the configured delay — that
-    is why geocode_delay_seconds defaults to 1.1, which is OSM's published
-    ceiling rather than a throughput target.
+    Irish house numbers are sparsely mapped in OSM, so an exact address
+    frequently returns nothing at all — '207 Rathmines Road Upper' does not
+    resolve. The query therefore widens in stages: exact address, then the same
+    with any 'Flat 2,' / 'Apartment 4,' prefix removed, then the town, then the
+    county. A county centroid is a poor coordinate but an honest one, and it
+    scores a long commute as long rather than as unknown.
 
-    Returns (None, None) rather than guessing; callers must treat that as a
-    missing commute, not as zero distance.
+    Cached on the original text, so each ad is looked up once in its lifetime
+    and only genuinely new ads cost a request after the first run.
     """
     place = (place or "").strip()[:120]
     if not place:
         return None, None
-    query_text = f"{place}, {county}, Ireland" if county else f"{place}, Ireland"
+    suffix = f", {county}, Ireland" if county else ", Ireland"
+    key = place + suffix
+
     row = conn.execute("SELECT lat, lng FROM geocache WHERE query = ?",
-                       (query_text,)).fetchone()
+                       (key,)).fetchone()
     if row and row["lat"] is not None:
         return row["lat"], row["lng"]
 
-    query = urllib.parse.urlencode(
-        {"q": query_text, "format": "json", "limit": "1", "countrycodes": "ie"})
-    body = http_get(f"https://nominatim.openstreetmap.org/search?{query}",
-                    user_agent)
-    if body:
+    candidates = [key]
+    stripped = re.sub(r"^(flat|apartment|apt|unit|studio)[^,]*,\s*", "", place,
+                      flags=re.I)
+    if stripped != place:
+        candidates.append(stripped + suffix)
+    if area:
+        candidates.append(f"{area}{suffix}")
+    if county:
+        candidates.append(f"{county}, Ireland")
+
+    for index, query_text in enumerate(candidates):
+        if index:
+            time.sleep(delay)
+        query = urllib.parse.urlencode(
+            {"q": query_text, "format": "json", "limit": "1",
+             "countrycodes": "ie"})
+        body = http_get(f"https://nominatim.openstreetmap.org/search?{query}",
+                        user_agent)
+        if not body:
+            continue
         try:
             hits = json.loads(body)
         except json.JSONDecodeError:
-            hits = []
+            continue
         if hits:
             lat = float(hits[0]["lat"])
             lng = float(hits[0]["lon"])
             conn.execute(
                 "INSERT OR REPLACE INTO geocache (query, lat, lng, ts) "
-                "VALUES (?,?,?,?)", (query_text, lat, lng, now_iso()))
+                "VALUES (?,?,?,?)", (key, lat, lng, now_iso()))
             conn.commit()
             return lat, lng
     return None, None
@@ -2677,11 +2696,11 @@ def cmd_ingest_search(args, cfg) -> None:
             if not rec:
                 continue
             lat, lng = geocode_place(conn, rec["title"] or rec["area"],
-                                     rec["county"], daft["user_agent"])
+                                     rec["county"], daft["user_agent"],
+                                     area=rec["area"], delay=settle)
             if lat is not None:
                 rec["lat"], rec["lng"] = lat, lng
                 geocoded += 1
-                time.sleep(settle)
             records.append(rec)
         log(f"  {len(records)} record(s) built, {geocoded} with coordinates")
 
