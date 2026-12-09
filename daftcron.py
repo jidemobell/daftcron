@@ -2687,8 +2687,8 @@ def cmd_ingest_search(args, cfg) -> None:
     else:
         log("  ! ad pages are unreachable from this host (403). Falling back "
             "to search-only records:")
-        log("      no description, no eircode — coordinates come from a "
-            "per-area geocode")
+        log("      no description, no eircode — coordinates come from an OSM "
+            "lookup")
         settle = float(daft.get("geocode_delay_seconds", 1.1) or 0)
         geocoded = 0
         for stub in batch:
@@ -3541,6 +3541,48 @@ def cmd_uninstall_schedule(args, cfg) -> None:
     log("job unloaded — nothing runs automatically")
 
 
+def cmd_geocode(args, cfg) -> None:
+    """Fill in coordinates for listings stored without them.
+
+    Needed after a run that fell back to search-only records before the
+    geocoder was widened, and after any change to how addresses are resolved.
+    Successes are cached, so re-running is cheap and only misses are retried.
+    """
+    conn = open_db()
+    user_agent = cfg["daft"]["user_agent"]
+    delay = float(cfg["daft"].get("geocode_delay_seconds", 1.1) or 0)
+    rows = conn.execute(
+        "SELECT id, title, area, county FROM listings "
+        "WHERE lat IS NULL OR lng IS NULL ORDER BY score DESC"
+    ).fetchall()
+    if not rows:
+        log("geocode: every stored listing already has a point")
+        conn.close()
+        return
+
+    log(f"geocode: {len(rows)} listing(s) without a point")
+    filled = 0
+    for i, row in enumerate(rows, 1):
+        lat, lng = geocode_place(conn, row["title"] or row["area"],
+                                 row["county"] or "", user_agent,
+                                 area=row["area"] or "", delay=delay)
+        if lat is not None:
+            conn.execute("UPDATE listings SET lat=?, lng=? WHERE id=?",
+                         (lat, lng, row["id"]))
+            filled += 1
+        if i % 25 == 0:
+            conn.commit()
+            log(f"  {i}/{len(rows)} — {filled} filled")
+    conn.commit()
+    log(f"geocode: {filled}/{len(rows)} filled in")
+    conn.close()
+
+    if args.rescore:
+        log("re-scoring so the new coordinates change the ranking")
+        rescore_args = argparse.Namespace(alert=False, dry_run=args.dry_run)
+        cmd_rescore(rescore_args, cfg)
+
+
 def cmd_status(args, cfg) -> None:
     """One-page readiness check. Never prints a credential."""
     ok, warn, bad = "\u2713", "!", "\u2717"
@@ -3929,6 +3971,13 @@ def main() -> None:
                            help="also send any listing that now qualifies "
                                 "but has never been alerted")
 
+    p_geo = sub.add_parser("geocode",
+                           help="fill in missing coordinates via OpenStreetMap")
+    p_geo.add_argument("--rescore", action="store_true",
+                       help="re-score afterwards so the ranking reflects them")
+    p_geo.add_argument("--dry-run", action="store_true",
+                       help="do not send alerts while re-scoring")
+
     sub.add_parser("report", help="regenerate the HTML report")
     sub.add_parser("stats", help="database summary")
     sub.add_parser("export", help="dump matches to CSV")
@@ -3947,6 +3996,7 @@ def main() -> None:
         "check-imap": cmd_check_imap,
         "telegram-id": cmd_telegram_id,
         "status": cmd_status,
+        "geocode": cmd_geocode,
         "install-schedule": cmd_install_schedule,
         "uninstall-schedule": cmd_uninstall_schedule,
         "cadence": cmd_cadence,
