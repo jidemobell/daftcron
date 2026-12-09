@@ -146,6 +146,11 @@ search_max_pages = 6
 # without tripping it. Whatever is left over is still unseen next run.
 max_details_per_run = 120
 
+# Only used when ad pages are unreachable from this host (a 403), where
+# coordinates come from OpenStreetMap instead. Nominatim asks for at most one
+# request per second; results are cached per town, so repeat areas cost nothing.
+geocode_delay_seconds = 1.1
+
 # Fetch each new listing's ad page once, to read its coordinates (`point`).
 # The search API returns no point, and the alert email never did either, so
 # without this the commute can only be guessed from the address slug. One

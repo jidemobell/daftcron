@@ -458,7 +458,8 @@ def search_stubs(cfg: dict) -> list[dict]:
             path = inner.get("seoFriendlyPath")
             if ad_id and path and ad_id not in seen:
                 seen.add(ad_id)
-                stubs.append({"id": ad_id, "url": BASE_URL + path})
+                stubs.append({"id": ad_id, "url": BASE_URL + path,
+                              "raw": inner})
 
         paging = doc.get("paging") or {}
         if not paging.get("nextFrom"):
@@ -466,6 +467,156 @@ def search_stubs(cfg: dict) -> list[dict]:
         time.sleep(float(daft.get("request_delay_seconds", 1.0) or 0))
 
     return stubs
+
+
+def _price_from_text(value) -> int | None:
+    """'€1,500 per month' -> 1500. Weekly rents are converted to monthly.
+
+    Mirrors what daftlistings does, because a weekly price compared against a
+    monthly budget would silently look like a bargain.
+    """
+    text = str(value or "")
+    m = re.search(r"€\s*([\d,]+)", text)
+    if not m:
+        return None
+    amount = int(m.group(1).replace(",", ""))
+    if re.search(r"\bweek", text, re.I):
+        amount = round(amount * 30 / 7)
+    return amount or None
+
+
+def _county_area_from_url(url: str) -> tuple[str, str]:
+    """Pull a county and a rough town out of the ad slug.
+
+    The search API gives no place names, only primaryAreaId, and the ad page
+    that would carry them is unreachable from a blocked host. The slug does
+    carry them — '/for-rent/cullahill-co-laois/6740708' — so this reads them
+    back out. Longest county name wins, which is what keeps 'westmeath' from
+    matching as 'meath'.
+    """
+    compact = re.sub(r"-+co-+|-+county-+", "-", str(url).lower())
+    county = ""
+    for name in COUNTY_SHAPE_IDS:
+        if name in compact and len(name) > len(county):
+            county = name
+
+    slug = compact.rsplit("/", 2)[-2] if compact.count("/") >= 2 else compact
+    words = [w for w in slug.split("-")
+             if w and w not in COUNTY_SHAPE_IDS and w not in ("co", "county")
+             and not w.isdigit()]
+    area = words[-1] if words else ""
+    return (county.capitalize() if county else ""), area
+
+
+def _epoch_ms_to_iso(value) -> str:
+    """Daft's search dates are epoch milliseconds."""
+    try:
+        stamp = int(value) / 1000
+    except (TypeError, ValueError):
+        return ""
+    try:
+        return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def parse_search_listing(inner: dict, url: str) -> dict | None:
+    """Build a record from the search payload alone.
+
+    Everything below is what that payload actually carries. What is missing is
+    honest rather than invented: no point (geocoded separately), no description
+    (so the scam-phrase and exclude_keywords checks stay dormant), no eircode,
+    no view count.
+    """
+    price = _price_from_text(inner.get("price"))
+    if not price:
+        return None
+    county, area = _county_area_from_url(url)
+    seller = inner.get("seller") or {}
+    seller_kind = str(seller.get("sellerType") or "").lower()
+    for kind in ("private", "agent", "developer"):
+        if seller_kind.startswith(kind):
+            seller_kind = kind
+            break
+    ber = inner.get("ber")
+    if isinstance(ber, dict):
+        ber = ber.get("rating")
+    published = _epoch_ms_to_iso(inner.get("publishDate"))
+    media = inner.get("media") or {}
+    facilities = inner.get("facilities")
+
+    return {
+        "id": _to_int(inner.get("id")),
+        "url": url,
+        "title": (inner.get("title") or "").strip(),
+        "price": price,
+        "beds": _leading_int(inner.get("numBedrooms")),
+        "baths": _leading_int(inner.get("numBathrooms")),
+        "property_type": _singular(str(inner.get("propertyType") or "").lower()),
+        "county": county,
+        "area": area,
+        "ber": _ber_letter(ber),
+        "seller_type": seller_kind,
+        "seller_name": seller.get("name") or "",
+        "images": len(media.get("images") or []) if isinstance(media, dict) else 0,
+        "views": 0,
+        "first_publish": published,
+        "publish_date": published,
+        "last_update": published,
+        "back_on_market": 0,
+        "lat": None,
+        "lng": None,
+        "description": "",
+        "facilities": ", ".join(map(str, facilities)) if isinstance(facilities, list) else "",
+        # Nothing more to fetch for this listing from this host.
+        "_detail_loaded": True,
+    }
+
+
+def geocode_place(conn: sqlite3.Connection, place: str, county: str,
+                  user_agent: str) -> tuple[float | None, float | None]:
+    """Coordinates for a place name via OSM, cached forever.
+
+    `place` is the ad's title, because the slug alone loses the street: the
+    last token of '...-37-bolton-street-north-dublin-city-dublin-1' is 'city',
+    which geocodes to nothing useful, while the title carries the full address.
+
+    Cached on that text, so each ad is looked up once in its lifetime and only
+    genuinely new ads cost a request after the first run. A first run against a
+    full market is therefore one request per ad at the configured delay — that
+    is why geocode_delay_seconds defaults to 1.1, which is OSM's published
+    ceiling rather than a throughput target.
+
+    Returns (None, None) rather than guessing; callers must treat that as a
+    missing commute, not as zero distance.
+    """
+    place = (place or "").strip()[:120]
+    if not place:
+        return None, None
+    query_text = f"{place}, {county}, Ireland" if county else f"{place}, Ireland"
+    row = conn.execute("SELECT lat, lng FROM geocache WHERE query = ?",
+                       (query_text,)).fetchone()
+    if row and row["lat"] is not None:
+        return row["lat"], row["lng"]
+
+    query = urllib.parse.urlencode(
+        {"q": query_text, "format": "json", "limit": "1", "countrycodes": "ie"})
+    body = http_get(f"https://nominatim.openstreetmap.org/search?{query}",
+                    user_agent)
+    if body:
+        try:
+            hits = json.loads(body)
+        except json.JSONDecodeError:
+            hits = []
+        if hits:
+            lat = float(hits[0]["lat"])
+            lng = float(hits[0]["lon"])
+            conn.execute(
+                "INSERT OR REPLACE INTO geocache (query, lat, lng, ts) "
+                "VALUES (?,?,?,?)", (query_text, lat, lng, now_iso()))
+            conn.commit()
+            return lat, lng
+    return None, None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -713,6 +864,16 @@ CREATE TABLE IF NOT EXISTS runs (
     new       INTEGER,
     alerted   INTEGER,
     mode      TEXT
+);
+
+-- Geocoded area centres, so a per-listing coordinate survives the loss of the
+-- ad page. Keyed on the area text rather than the listing, because dozens of
+-- ads share a town and one lookup answers all of them.
+CREATE TABLE IF NOT EXISTS geocache (
+    query TEXT PRIMARY KEY,
+    lat   REAL,
+    lng   REAL,
+    ts    TEXT
 );
 """
 
@@ -2484,16 +2645,48 @@ def cmd_ingest_search(args, cfg) -> None:
             f"{len(fresh) - len(batch)} left for the next")
 
     records: list[dict] = []
-    for i, stub in enumerate(batch, 1):
-        rec = fetch_detail(cfg, stub["id"], stub["url"])
-        if rec:
+    # Probe once, rather than spending the whole batch discovering the same
+    # thing: daft.ie serves its ad pages to some networks and 403s others, and
+    # a datacenter address is on the wrong side of that. One request tells us
+    # which mode this host is in.
+    detail_available = False
+    if batch:
+        probe = fetch_detail(cfg, batch[0]["id"], batch[0]["url"])
+        if probe:
+            detail_available = True
+            records.append(probe)
+            batch = batch[1:]
+
+    if detail_available:
+        for i, stub in enumerate(batch, 1):
+            rec = fetch_detail(cfg, stub["id"], stub["url"])
+            if rec:
+                records.append(rec)
+            if i % 20 == 0:
+                log(f"  {i}/{len(batch)} fetched")
+            time.sleep(float(daft.get("request_delay_seconds", 1.0) or 0))
+    else:
+        log("  ! ad pages are unreachable from this host (403). Falling back "
+            "to search-only records:")
+        log("      no description, no eircode — coordinates come from a "
+            "per-area geocode")
+        settle = float(daft.get("geocode_delay_seconds", 1.1) or 0)
+        geocoded = 0
+        for stub in batch:
+            rec = parse_search_listing(stub["raw"], stub["url"])
+            if not rec:
+                continue
+            lat, lng = geocode_place(conn, rec["title"] or rec["area"],
+                                     rec["county"], daft["user_agent"])
+            if lat is not None:
+                rec["lat"], rec["lng"] = lat, lng
+                geocoded += 1
+                time.sleep(settle)
             records.append(rec)
-        if i % 20 == 0:
-            log(f"  {i}/{len(batch)} fetched")
-        time.sleep(float(daft.get("request_delay_seconds", 1.0) or 0))
+        log(f"  {len(records)} record(s) built, {geocoded} with coordinates")
 
     if not records:
-        log("search: nothing could be fetched — ads may have gone")
+        log("search: nothing could be fetched or parsed — ads may have gone")
         conn.execute(
             "INSERT INTO runs (ts, harvested, fetched, new, alerted, mode) VALUES (?,?,?,?,?,?)",
             (now_iso(), len(stubs), 0, 0, 0, "search"),
